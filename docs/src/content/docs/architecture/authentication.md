@@ -96,9 +96,11 @@ Failed authentication attempts are tracked in DynamoDB:
 | Max attempts | 5 per window |
 | Window | 15 minutes |
 | Storage | DynamoDB with TTL |
-| Scope | Per source IP |
+| Scope | Per viewer IP |
 
 Rate limit entries use the partition key pattern `RATELIMIT#<ip>` with a TTL attribute, so DynamoDB automatically cleans them up after the window expires.
+
+The viewer IP comes from an `X-Viewer-Ip` header that a CloudFront Function sets from the connecting address. `X-Forwarded-For` can't be used: Lambda Function URLs truncate it to the leftmost value, which the client controls. CloudFront also adds a secret `X-Origin-Verify` header to every origin request, and the API rejects requests without it, so the Function URL can't be called directly to bypass CloudFront, WAF, or the viewer IP header.
 
 ### WAF Rate Limiting (Optional)
 

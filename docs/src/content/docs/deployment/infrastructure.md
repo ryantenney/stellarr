@@ -14,7 +14,7 @@ Stellarr's AWS infrastructure is fully managed by Terraform. This page documents
 | API Lambda | `aws_lambda_function` | Python 3.12, ARM64, 512 MB, 30s timeout |
 | Cache Warmer Lambda | `aws_lambda_function` | Python 3.12, ARM64, 128 MB, 60s timeout |
 | Dependencies Layer | `aws_lambda_layer_version` | cryptography library (ARM64) |
-| Lambda Function URL | `aws_lambda_function_url` | Public, CORS configured |
+| Lambda Function URL | `aws_lambda_function_url` | Public, CORS configured; the API rejects requests without CloudFront's `X-Origin-Verify` header |
 
 ### Storage
 
@@ -164,7 +164,7 @@ After `terraform apply`, these outputs are available:
 | `frontend_bucket_name` | S3 bucket for frontend deploys |
 | `lambda_function_name` | API Lambda function name |
 | `lambda_deployment_bucket` | S3 bucket for Lambda packages |
-| `lambda_function_url` | Direct Lambda Function URL |
+| `lambda_function_url` | Direct Lambda Function URL (requests without the CloudFront origin header get 403) |
 | `dynamodb_table_name` | DynamoDB table name |
 | `app_secret_arn` | Secrets Manager ARN |
 | `cache_warmer_function_name` | Cache warmer Lambda name |

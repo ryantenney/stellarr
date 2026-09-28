@@ -173,12 +173,27 @@ resource "aws_lambda_function" "api" {
       RATE_LIMIT_MAX_ATTEMPTS   = tostring(var.rate_limit_max_attempts)
       RATE_LIMIT_WINDOW_SECONDS = tostring(var.rate_limit_window_seconds)
       VAPID_PUBLIC_KEY          = terraform_data.vapid_keys.output.public_key
+      ORIGIN_VERIFY_SECRET      = random_password.origin_verify.result
     }
+  }
+
+  # Code and the deps layer are deployed by backend-lambda/deploy.sh;
+  # without this, every apply would roll them back to the placeholders
+  lifecycle {
+    ignore_changes = [filename, source_code_hash, layers]
   }
 
   tags = {
     Name = "${local.name_prefix}-api"
   }
+}
+
+# Shared secret CloudFront sends to the Lambda origin. The function URL is
+# public (authorization NONE), so the API rejects requests without this header
+# to stop callers from bypassing CloudFront and WAF.
+resource "random_password" "origin_verify" {
+  length  = 48
+  special = false
 }
 
 # Placeholder for initial deployment
@@ -255,6 +270,10 @@ resource "aws_lambda_function" "cache_warmer" {
       AWS_REGION_NAME   = var.aws_region
       TRENDING_S3_BUCKET = aws_s3_bucket.trending.id
     }
+  }
+
+  lifecycle {
+    ignore_changes = [filename, source_code_hash]
   }
 
   tags = {

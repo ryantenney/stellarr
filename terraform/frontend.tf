@@ -174,6 +174,11 @@ resource "aws_cloudfront_distribution" "main" {
     domain_name = replace(replace(aws_lambda_function_url.api.function_url, "https://", ""), "/", "")
     origin_id   = "lambda-api"
 
+    custom_header {
+      name  = "X-Origin-Verify"
+      value = random_password.origin_verify.result
+    }
+
     custom_origin_config {
       http_port              = 80
       https_port             = 443
@@ -234,10 +239,15 @@ resource "aws_cloudfront_distribution" "main" {
 
     forwarded_values {
       query_string = true
-      headers      = ["Authorization", "Content-Type"]
+      headers      = ["Authorization", "Content-Type", "X-Viewer-Ip"]
       cookies {
         forward = "all"
       }
+    }
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.viewer_ip.arn
     }
 
     min_ttl     = 0
@@ -373,4 +383,20 @@ resource "aws_route53_record" "main" {
     zone_id                = aws_cloudfront_distribution.main.hosted_zone_id
     evaluate_target_health = false
   }
+}
+
+# Pass the real viewer IP to the API for login rate limiting.
+# Lambda function URLs truncate X-Forwarded-For to its leftmost (client-supplied)
+# value, so the backend reads this header instead. Any viewer-sent value is overwritten.
+resource "aws_cloudfront_function" "viewer_ip" {
+  name    = "${local.name_prefix}-viewer-ip"
+  runtime = "cloudfront-js-2.0"
+  comment = "Set X-Viewer-Ip from the connecting viewer address"
+  publish = true
+  code    = <<-EOT
+    function handler(event) {
+      event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
+      return event.request;
+    }
+  EOT
 }

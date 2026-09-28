@@ -182,6 +182,11 @@ resource "aws_wafv2_web_acl_logging_configuration" "main" {
   log_destination_configs = [aws_cloudwatch_log_group.waf[0].arn]
   resource_arn            = aws_wafv2_web_acl.main[0].arn
 
+  # Feed, webhook and sync tokens travel in the query string
+  redacted_fields {
+    query_string {}
+  }
+
   # Only log blocked requests to save costs
   logging_filter {
     default_behavior = "DROP"

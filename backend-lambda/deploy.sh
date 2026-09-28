@@ -32,7 +32,7 @@ docker run --rm --platform linux/arm64 \
     -c '
         pip install -r /var/task/requirements-layer.txt -t /var/layer --quiet && \
         python -m compileall -b -q /var/layer && \
-        find /var/layer -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+        { find /var/layer -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true; }
     '
 
 # Create layer zip

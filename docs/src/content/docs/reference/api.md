@@ -127,10 +127,11 @@ Content-Type: application/json
 
 {
   "tmdb_id": 1396,
-  "media_type": "tv",
-  "requested_by": "John"
+  "media_type": "tv"
 }
 ```
+
+`media_type` must be `movie` or `tv`. The request is attributed to the name in the session token; any `requested_by` in the body is ignored.
 
 **Response:**
 

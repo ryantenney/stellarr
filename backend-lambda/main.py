@@ -1,7 +1,9 @@
 from fastapi import FastAPI, HTTPException, Depends, Request, Response, Query, Header, Form
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from contextlib import asynccontextmanager
+from typing import Literal
 from mangum import Mangum
 import asyncio
 import json
@@ -96,13 +98,29 @@ RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get('RATE_LIMIT_WINDOW_SECONDS', '900
 # CORS config
 ALLOWED_ORIGIN = os.environ.get('ALLOWED_ORIGIN', '*')
 
+# Shared secret CloudFront adds to origin requests (set by Terraform).
+# When set, requests that reach the function URL without it are rejected.
+ORIGIN_VERIFY_SECRET = os.environ.get('ORIGIN_VERIFY_SECRET', '')
+
 # Session duration: 30 days in seconds
 SESSION_DURATION_SECONDS = 30 * 24 * 60 * 60
+
+MediaType = Literal["movie", "tv"]
+
+
+def get_auth_settings():
+    """Load settings, refusing to run auth with a missing signing key or password."""
+    settings = get_settings_lazy()
+    if not settings.app_secret_key or not settings.preshared_password:
+        # An empty HMAC key would let anyone mint valid session tokens
+        print("ERROR: APP_SECRET_KEY or PRESHARED_PASSWORD is not configured", flush=True)
+        raise HTTPException(status_code=503, detail="Server authentication is not configured")
+    return settings
 
 
 def create_session_token(name: str = "") -> str:
     """Create a signed session token with timestamp and optional name."""
-    settings = get_settings_lazy()
+    settings = get_auth_settings()
     timestamp = str(int(time.time()))
     # Include name in the signed payload
     name_b64 = base64.urlsafe_b64encode(name.encode()).decode().rstrip("=") if name else ""
@@ -118,6 +136,30 @@ def create_session_token(name: str = "") -> str:
 
 def verify_session_token(authorization: str | None = Header(None, alias="Authorization")) -> bool:
     """Verify the session token from Authorization header."""
+    _verify_token(authorization)
+    return True
+
+
+def get_verified_user(authorization: str | None = Header(None, alias="Authorization")) -> str | None:
+    """Verify the session token and return the signed user name (None for legacy tokens)."""
+    name_b64 = _verify_token(authorization)
+    if not name_b64:
+        return None
+    try:
+        # Restore padding for base64 decode
+        padding = 4 - (len(name_b64) % 4)
+        if padding != 4:
+            name_b64 += '=' * padding
+        return base64.urlsafe_b64decode(name_b64).decode('utf-8')
+    except Exception:
+        return None
+
+
+def _verify_token(authorization: str | None) -> str | None:
+    """
+    Validate a bearer token's signature and expiry.
+    Returns the encoded name segment (None for legacy two-part tokens).
+    """
     if not authorization:
         raise HTTPException(status_code=401, detail="Authorization header required")
 
@@ -135,6 +177,7 @@ def verify_session_token(authorization: str | None = Header(None, alias="Authori
         payload = f"{timestamp_str}.{name_b64}"
     elif len(token_parts) == 2:
         timestamp_str, sig_b64 = token_parts
+        name_b64 = None
         payload = timestamp_str
     else:
         raise HTTPException(status_code=401, detail="Invalid token format")
@@ -147,7 +190,7 @@ def verify_session_token(authorization: str | None = Header(None, alias="Authori
     if time.time() - timestamp > SESSION_DURATION_SECONDS:
         raise HTTPException(status_code=401, detail="Session expired")
 
-    settings = get_settings_lazy()
+    settings = get_auth_settings()
     expected_sig = hmac.new(
         settings.app_secret_key.encode(),
         payload.encode(),
@@ -155,38 +198,11 @@ def verify_session_token(authorization: str | None = Header(None, alias="Authori
     ).digest()
     expected_b64 = base64.urlsafe_b64encode(expected_sig).decode().rstrip("=")
 
-    if not secrets.compare_digest(sig_b64, expected_b64):
+    # Compare as bytes: compare_digest raises TypeError on non-ASCII str input
+    if not secrets.compare_digest(sig_b64.encode(), expected_b64.encode()):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    return True
-
-
-def get_user_from_token(authorization: str | None = Header(None, alias="Authorization")) -> str | None:
-    """Extract user name from session token. Returns None if not available."""
-    if not authorization:
-        return None
-
-    parts = authorization.split(" ", 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return None
-
-    token = parts[1]
-    token_parts = token.split(".")
-
-    # New format: timestamp.name_b64.signature (3 parts)
-    if len(token_parts) == 3:
-        _, name_b64, _ = token_parts
-        if name_b64:
-            try:
-                # Restore padding for base64 decode
-                padding = 4 - (len(name_b64) % 4)
-                if padding != 4:
-                    name_b64 += '=' * padding
-                return base64.urlsafe_b64decode(name_b64).decode('utf-8')
-            except Exception:
-                return None
-
-    return None
+    return name_b64
 
 
 @asynccontextmanager
@@ -212,6 +228,17 @@ app.add_middleware(
 )
 
 
+# Reject requests that bypass CloudFront (and WAF) by calling the function URL directly
+@app.middleware("http")
+async def verify_origin(request: Request, call_next):
+    if ORIGIN_VERIFY_SECRET:
+        provided = request.headers.get("x-origin-verify", "")
+        if not secrets.compare_digest(provided.encode(), ORIGIN_VERIFY_SECRET.encode()):
+            print(f"DEBUG: Rejected request without origin secret - {request.method} {request.url.path}", flush=True)
+            return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+    return await call_next(request)
+
+
 # Request logging middleware
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -231,13 +258,19 @@ async def log_requests(request: Request, call_next):
 # --- Auth Helpers ---
 
 def get_client_ip(request: Request) -> str:
-    """Get client IP, accounting for CloudFront/proxy forwarding."""
-    # CloudFront adds the real client IP to X-Forwarded-For
+    """Get the viewer IP for rate limiting."""
+    # Set by a CloudFront Function from the connecting viewer address; any value
+    # the client sends is overwritten. Only trustworthy together with the origin
+    # secret check, which blocks direct calls to the function URL.
+    viewer_ip = request.headers.get("x-viewer-ip")
+    if viewer_ip:
+        return viewer_ip.strip()
+    # Fallback for deployments without the CloudFront Function. Function URLs
+    # truncate X-Forwarded-For to its leftmost value, which the client controls,
+    # so this is spoofable.
     forwarded_for = request.headers.get("x-forwarded-for")
     if forwarded_for:
-        # X-Forwarded-For can be a comma-separated list; first is the client
         return forwarded_for.split(",")[0].strip()
-    # Fallback to direct client IP
     return request.client.host if request.client else "unknown"
 
 
@@ -262,7 +295,7 @@ def verify_feed_token(token: str | None = Query(None, alias="token")):
             detail="Feed token required. Add ?token=YOUR_TOKEN to the URL."
         )
 
-    if not secrets.compare_digest(token, settings.feed_token):
+    if not secrets.compare_digest(token.encode(), settings.feed_token.encode()):
         raise HTTPException(status_code=401, detail="Invalid feed token")
 
     return True
@@ -285,7 +318,7 @@ def verify_plex_webhook_token(token: str | None = Query(None, alias="token")):
             detail="Webhook token required. Add ?token=YOUR_TOKEN to the URL."
         )
 
-    if not secrets.compare_digest(token, settings.plex_webhook_token):
+    if not secrets.compare_digest(token.encode(), settings.plex_webhook_token.encode()):
         raise HTTPException(status_code=401, detail="Invalid webhook token")
 
     return True
@@ -309,7 +342,7 @@ class AuthChallenge(BaseModel):
 
 def verify_challenge_hash(origin: str, timestamp: int, provided_hash: str) -> bool:
     """Verify the challenge-response hash with PBKDF2 key derivation."""
-    settings = get_settings_lazy()
+    settings = get_auth_settings()
     # 1. Derive key using PBKDF2 (makes brute-force attacks expensive)
     derived_key = hashlib.pbkdf2_hmac(
         'sha256',
@@ -324,7 +357,7 @@ def verify_challenge_hash(origin: str, timestamp: int, provided_hash: str) -> bo
     challenge_string = f"{derived_key_hex}:{timestamp}"
     expected_hash = hashlib.sha256(challenge_string.encode()).hexdigest()
 
-    return secrets.compare_digest(provided_hash, expected_hash)
+    return secrets.compare_digest(provided_hash.encode(), expected_hash.encode())
 
 
 @app.get("/api/auth/params")
@@ -385,9 +418,29 @@ def verify_auth(data: AuthChallenge, request: Request):
 # --- Search ---
 
 class SearchQuery(BaseModel):
-    query: str
-    media_type: str | None = None
-    page: int = 1
+    query: str = Field(max_length=200)
+    media_type: MediaType | None = None
+    page: int = Field(default=1, ge=1, le=500)
+
+
+def upstream_error(context: str, e: Exception) -> HTTPException:
+    """
+    Log an upstream failure and return a generic HTTP error.
+    Never echo the exception to the client: httpx errors include the full TMDB URL,
+    which carries the api_key query parameter.
+    """
+    import httpx
+    if isinstance(e, httpx.HTTPStatusError):
+        status = e.response.status_code
+        print(f"{context}: upstream returned {status} for {e.request.url.path}", flush=True)
+        if status == 404:
+            return HTTPException(status_code=404, detail="Not found on TMDB")
+        return HTTPException(status_code=502, detail="TMDB request failed")
+    if isinstance(e, httpx.HTTPError):
+        print(f"{context}: {type(e).__name__} calling {e.request.url.path}", flush=True)
+        return HTTPException(status_code=502, detail="TMDB request failed")
+    print(f"{context}: {type(e).__name__}: {e}", flush=True)
+    return HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.post("/api/search")
@@ -464,19 +517,20 @@ async def search(data: SearchQuery, _: bool = Depends(verify_session_token)):
             "total_results": results.get("total_results", 0)
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise upstream_error("SEARCH", e)
 
 
 # --- Requests ---
 
 class MediaRequest(BaseModel):
-    tmdb_id: int
-    media_type: str
-    requested_by: str | None = None  # Name of person who requested
+    tmdb_id: int = Field(gt=0)
+    media_type: MediaType
+    # requested_by is taken from the signed session token, not the request body,
+    # since it decides whose device receives the fulfillment push notification
 
 
 @app.post("/api/request")
-async def create_request(data: MediaRequest, _: bool = Depends(verify_session_token)):
+async def create_request(data: MediaRequest, user_name: str | None = Depends(get_verified_user)):
     """Add a media item to the request list."""
     tmdb = get_tmdb_client()
     db = get_database()
@@ -503,7 +557,7 @@ async def create_request(data: MediaRequest, _: bool = Depends(verify_session_to
             poster_path=details.get("poster_path"),
             imdb_id=imdb_id,
             tvdb_id=tvdb_id,
-            requested_by=data.requested_by
+            requested_by=user_name
         )
 
         if success:
@@ -511,11 +565,11 @@ async def create_request(data: MediaRequest, _: bool = Depends(verify_session_to
         else:
             return {"success": False, "message": "Item may already be requested"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise upstream_error("REQUEST", e)
 
 
 @app.delete("/api/request/{media_type}/{tmdb_id}")
-def delete_request(media_type: str, tmdb_id: int, _: bool = Depends(verify_session_token)):
+def delete_request(media_type: MediaType, tmdb_id: int, _: bool = Depends(verify_session_token)):
     """Remove a media item from the request list."""
     db = get_database()
     success = db.remove_request(tmdb_id, media_type)
@@ -525,7 +579,7 @@ def delete_request(media_type: str, tmdb_id: int, _: bool = Depends(verify_sessi
 
 
 @app.get("/api/requests")
-def list_requests(media_type: str | None = None, _: bool = Depends(verify_session_token)):
+def list_requests(media_type: MediaType | None = None, _: bool = Depends(verify_session_token)):
     """Get all requests, optionally filtered by media type."""
     db = get_database()
     requests = db.get_all_requests(media_type)
@@ -558,9 +612,39 @@ def get_library_status(_: bool = Depends(verify_session_token)):
 
 # --- Push Notifications ---
 
+class PushKeys(BaseModel):
+    p256dh: str = Field(max_length=256)
+    auth: str = Field(max_length=256)
+
+
 class PushSubscription(BaseModel):
-    endpoint: str
-    keys: dict  # {'p256dh': '...', 'auth': '...'}
+    endpoint: str = Field(max_length=2048)
+    keys: PushKeys
+
+
+def is_valid_push_endpoint(endpoint: str) -> bool:
+    """
+    Push services (FCM, Mozilla, Apple, WNS) are always HTTPS hostnames.
+    The server POSTs to this URL later, so reject anything that could point
+    it at internal or local addresses.
+    """
+    from urllib.parse import urlparse
+    import ipaddress
+
+    try:
+        parsed = urlparse(endpoint)
+        host = parsed.hostname
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
 
 
 @app.get("/api/push/vapid-public-key")
@@ -578,16 +662,19 @@ def get_vapid_public_key(_: bool = Depends(verify_session_token)):
 @app.post("/api/push/subscribe")
 def subscribe_push(
     subscription: PushSubscription,
-    user_name: str = Depends(get_user_from_token)
+    user_name: str | None = Depends(get_verified_user)
 ):
     """Subscribe to push notifications."""
     if not user_name:
         raise HTTPException(status_code=401, detail="User name required for push subscription")
 
+    if not is_valid_push_endpoint(subscription.endpoint):
+        raise HTTPException(status_code=400, detail="Invalid push endpoint")
+
     db = get_database()
     success = db.save_push_subscription(user_name, {
         'endpoint': subscription.endpoint,
-        'keys': subscription.keys
+        'keys': subscription.keys.model_dump()
     })
 
     if not success:
@@ -598,7 +685,7 @@ def subscribe_push(
 
 
 @app.delete("/api/push/subscribe")
-def unsubscribe_push(user_name: str = Depends(get_user_from_token)):
+def unsubscribe_push(user_name: str | None = Depends(get_verified_user)):
     """Unsubscribe from push notifications."""
     if not user_name:
         raise HTTPException(status_code=401, detail="User name required")
@@ -610,7 +697,7 @@ def unsubscribe_push(user_name: str = Depends(get_user_from_token)):
 
 
 @app.get("/api/push/status")
-def get_push_status(user_name: str = Depends(get_user_from_token)):
+def get_push_status(user_name: str | None = Depends(get_verified_user)):
     """Check if user has an active push subscription."""
     if not user_name:
         return {"subscribed": False}
@@ -641,6 +728,12 @@ def send_fulfillment_notification(request_data: dict) -> bool:
         print(f"PUSH: No subscription for user '{requested_by}', skipping notification", flush=True)
         return False
 
+    # Subscriptions stored before endpoint validation existed may point anywhere
+    if not is_valid_push_endpoint(subscription.get('endpoint', '')):
+        print(f"PUSH: Invalid endpoint stored for '{requested_by}', removing", flush=True)
+        db.delete_push_subscription(requested_by)
+        return False
+
     title = request_data.get('title', 'Unknown')
     media_type = request_data.get('media_type', 'media')
     poster_path = request_data.get('poster_path')
@@ -664,7 +757,8 @@ def send_fulfillment_notification(request_data: dict) -> bool:
             subscription=subscription,
             data=notification,
             vapid_private_key=settings.vapid_private_key,
-            vapid_claims={"sub": "mailto:admin@example.com"}
+            # Push services use the subject to contact the sender; Apple rejects placeholder values
+            vapid_claims={"sub": os.environ.get("BASE_URL") or "mailto:admin@example.com"}
         )
         if success:
             print(f"PUSH: Sent notification to '{requested_by}' for '{title}'", flush=True)
@@ -774,8 +868,6 @@ def plex_webhook(
     Configure in Plex: Settings -> Webhooks -> Add
     URL: https://your-domain.com/webhook/plex?token=YOUR_PLEX_WEBHOOK_TOKEN
     """
-    import json
-
     settings = get_settings_lazy()
     db = get_database()
     plex = get_plex_module()
@@ -886,10 +978,11 @@ def plex_webhook(
     # 4. Try TVDB reverse lookup (episode TVDB ID → show TVDB ID)
     # Only do this if we have an episode TVDB ID and haven't matched yet
     if not matched_request and media.episode_tvdb_id:
-        import asyncio
         tvdb = get_tvdb_module()
         print(f"WEBHOOK: Attempting TVDB reverse lookup for episode {media.episode_tvdb_id}", flush=True)
-        show_tvdb_id_resolved = asyncio.get_event_loop().run_until_complete(
+        # This sync endpoint runs in a worker thread with no event loop, so
+        # get_event_loop() raises RuntimeError there - start a fresh loop instead
+        show_tvdb_id_resolved = asyncio.run(
             tvdb.get_series_id_from_episode(media.episode_tvdb_id)
         )
         if show_tvdb_id_resolved:
@@ -981,8 +1074,6 @@ async def sync_library_endpoint(
 
     Add &clear=true on first batch to clear existing items.
     """
-    import json
-
     db = get_database()
 
     if media_type not in ('movie', 'tv'):
@@ -998,18 +1089,26 @@ async def sync_library_endpoint(
         print(f"SYNC: Body is not a list for media_type='{media_type}'", flush=True)
         raise HTTPException(status_code=400, detail="Body must be a JSON array")
 
-    print(f"SYNC: Starting sync for media_type='{media_type}' count={len(data)} clear={clear}", flush=True)
+    # Drop malformed entries rather than failing the whole batch on one bad item
+    items = [
+        item for item in data
+        if isinstance(item, dict) and isinstance(item.get('tmdb_id'), int) and not isinstance(item.get('tmdb_id'), bool)
+    ]
+    if len(items) != len(data):
+        print(f"SYNC: Skipped {len(data) - len(items)} items without an integer tmdb_id", flush=True)
+
+    print(f"SYNC: Starting sync for media_type='{media_type}' count={len(items)} clear={clear}", flush=True)
 
     # Sync the library
-    count = db.sync_library(data, media_type, clear_first=clear)
+    count = db.sync_library(items, media_type, clear_first=clear)
 
-    # Mark any matching requests as added
+    # Mark matching pending requests as added. Intersect with the (small) set of
+    # pending requests first instead of issuing one conditional update per library item.
+    pending_ids = {r['tmdb_id'] for r in db.get_all_requests(media_type) if not r.get('added_at')}
     marked = 0
-    for item in data:
-        tmdb_id = item.get('tmdb_id')
-        if tmdb_id:
-            if db.mark_as_added(tmdb_id, media_type):
-                marked += 1
+    for tmdb_id in pending_ids & {item['tmdb_id'] for item in items}:
+        if db.mark_as_added(tmdb_id, media_type):
+            marked += 1
 
     result = {
         "status": "success",
