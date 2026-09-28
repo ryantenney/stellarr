@@ -4,8 +4,8 @@ services:
     container_name: stellarr-backend
     restart: unless-stopped
     environment:
-      - APP_SECRET_KEY=${APP_SECRET_KEY:-change-me-in-production}
-      - PRESHARED_PASSWORD=${PRESHARED_PASSWORD:-changeme}
+      - APP_SECRET_KEY=${APP_SECRET_KEY:?APP_SECRET_KEY must be set in .env}
+      - PRESHARED_PASSWORD=${PRESHARED_PASSWORD:?PRESHARED_PASSWORD must be set in .env}
       - TMDB_API_KEY=${TMDB_API_KEY}
       - FEED_TOKEN=${FEED_TOKEN:-}
       - DATABASE_PATH=/app/data/stellarr.db
@@ -14,7 +14,7 @@ services:
     networks:
       - stellarr-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
       interval: 30s
       timeout: 10s
       retries: 3

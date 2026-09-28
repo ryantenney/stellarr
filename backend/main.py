@@ -1,7 +1,8 @@
 from fastapi import FastAPI, HTTPException, Depends, Request, Response, Query, Header, Form
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from contextlib import asynccontextmanager
+from typing import Literal
 import asyncio
 import secrets
 import hmac
@@ -31,6 +32,8 @@ settings = get_settings()
 
 # Session duration: 30 days in seconds
 SESSION_DURATION_SECONDS = 30 * 24 * 60 * 60
+
+MediaType = Literal["movie", "tv"]
 
 
 def create_session_token() -> str:
@@ -75,7 +78,8 @@ def verify_session_token(authorization: str | None = Header(None, alias="Authori
     ).digest()
     expected_b64 = base64.urlsafe_b64encode(expected_sig).decode().rstrip("=")
 
-    if not secrets.compare_digest(sig_b64, expected_b64):
+    # Compare as bytes: compare_digest raises TypeError on non-ASCII str input
+    if not secrets.compare_digest(sig_b64.encode(), expected_b64.encode()):
         raise HTTPException(status_code=401, detail="Invalid token")
 
     return True
@@ -119,7 +123,7 @@ def verify_feed_token(token: str | None = Query(None, alias="token")):
             detail="Feed token required. Add ?token=YOUR_TOKEN to the URL."
         )
 
-    if not secrets.compare_digest(token, settings.feed_token):
+    if not secrets.compare_digest(token.encode(), settings.feed_token.encode()):
         raise HTTPException(status_code=401, detail="Invalid feed token")
 
     return True
@@ -140,7 +144,7 @@ def verify_plex_webhook_token(token: str | None = Query(None, alias="token")):
             detail="Webhook token required. Add ?token=YOUR_TOKEN to the URL."
         )
 
-    if not secrets.compare_digest(token, settings.plex_webhook_token):
+    if not secrets.compare_digest(token.encode(), settings.plex_webhook_token.encode()):
         raise HTTPException(status_code=401, detail="Invalid webhook token")
 
     return True
@@ -155,7 +159,7 @@ class PasswordCheck(BaseModel):
 @app.post("/api/auth/verify")
 async def verify_auth(data: PasswordCheck):
     """Verify the preshared password and return a session token."""
-    if secrets.compare_digest(data.password, settings.preshared_password):
+    if secrets.compare_digest(data.password.encode(), settings.preshared_password.encode()):
         token = create_session_token()
         return {"valid": True, "token": token}
     raise HTTPException(status_code=401, detail="Invalid password")
@@ -164,9 +168,29 @@ async def verify_auth(data: PasswordCheck):
 # --- Search ---
 
 class SearchQuery(BaseModel):
-    query: str
-    media_type: str | None = None  # "movie", "tv", or None for multi
-    page: int = 1
+    query: str = Field(max_length=200)
+    media_type: MediaType | None = None  # None for multi
+    page: int = Field(default=1, ge=1, le=500)
+
+
+def upstream_error(context: str, e: Exception) -> HTTPException:
+    """
+    Log an upstream failure and return a generic HTTP error.
+    Never echo the exception to the client: httpx errors include the full TMDB URL,
+    which carries the api_key query parameter.
+    """
+    import httpx
+    if isinstance(e, httpx.HTTPStatusError):
+        status = e.response.status_code
+        print(f"{context}: upstream returned {status} for {e.request.url.path}")
+        if status == 404:
+            return HTTPException(status_code=404, detail="Not found on TMDB")
+        return HTTPException(status_code=502, detail="TMDB request failed")
+    if isinstance(e, httpx.HTTPError):
+        print(f"{context}: {type(e).__name__} calling {e.request.url.path}")
+        return HTTPException(status_code=502, detail="TMDB request failed")
+    print(f"{context}: {type(e).__name__}: {e}")
+    return HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.post("/api/search")
@@ -242,14 +266,14 @@ async def search(data: SearchQuery, _: bool = Depends(verify_session_token)):
             "total_results": results.get("total_results", 0)
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise upstream_error("SEARCH", e)
 
 
 # --- Requests ---
 
 class MediaRequest(BaseModel):
-    tmdb_id: int
-    media_type: str  # "movie" or "tv"
+    tmdb_id: int = Field(gt=0)
+    media_type: MediaType
 
 
 @app.post("/api/request")
@@ -286,11 +310,11 @@ async def create_request(data: MediaRequest, _: bool = Depends(verify_session_to
         else:
             return {"success": False, "message": "Item may already be requested"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise upstream_error("REQUEST", e)
 
 
 @app.delete("/api/request/{media_type}/{tmdb_id}")
-async def delete_request(media_type: str, tmdb_id: int, _: bool = Depends(verify_session_token)):
+async def delete_request(media_type: MediaType, tmdb_id: int, _: bool = Depends(verify_session_token)):
     """Remove a media item from the request list."""
     success = await remove_request(tmdb_id, media_type)
     if success:
@@ -299,7 +323,7 @@ async def delete_request(media_type: str, tmdb_id: int, _: bool = Depends(verify
 
 
 @app.get("/api/requests")
-async def list_requests(media_type: str | None = None, _: bool = Depends(verify_session_token)):
+async def list_requests(media_type: MediaType | None = None, _: bool = Depends(verify_session_token)):
     """Get all requests, optionally filtered by media type."""
     requests = await get_all_requests(media_type)
     return {"requests": requests}
@@ -637,16 +661,22 @@ async def sync_library_endpoint(
     if not isinstance(data, list):
         raise HTTPException(status_code=400, detail="Body must be a JSON array")
 
-    # Sync the library
-    count = await sync_library(data, media_type, clear_first=clear)
+    # Drop malformed entries rather than failing the whole batch on one bad item
+    items = [
+        item for item in data
+        if isinstance(item, dict) and isinstance(item.get('tmdb_id'), int) and not isinstance(item.get('tmdb_id'), bool)
+    ]
 
-    # Mark any matching requests as added
+    # Sync the library
+    count = await sync_library(items, media_type, clear_first=clear)
+
+    # Mark matching pending requests as added. Intersect with the (small) set of
+    # pending requests first instead of issuing one update per library item.
+    pending_ids = {r['tmdb_id'] for r in await get_all_requests(media_type) if not r.get('added_at')}
     marked = 0
-    for item in data:
-        tmdb_id = item.get('tmdb_id')
-        if tmdb_id:
-            if await mark_as_added(tmdb_id, media_type):
-                marked += 1
+    for tmdb_id in pending_ids & {item['tmdb_id'] for item in items}:
+        if await mark_as_added(tmdb_id, media_type):
+            marked += 1
 
     return {
         "status": "success",

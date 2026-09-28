@@ -82,7 +82,7 @@ async def add_request(
     """Add a media request to the database."""
     async with aiosqlite.connect(settings.database_path) as db:
         try:
-            await db.execute(
+            cursor = await db.execute(
                 """
                 INSERT OR IGNORE INTO requests
                 (tmdb_id, media_type, title, year, overview, poster_path, imdb_id, tvdb_id)
@@ -91,7 +91,8 @@ async def add_request(
                 (tmdb_id, media_type, title, year, overview, poster_path, imdb_id, tvdb_id)
             )
             await db.commit()
-            return True
+            # INSERT OR IGNORE affects no rows when the item is already requested
+            return cursor.rowcount > 0
         except Exception as e:
             print(f"Error adding request: {e}")
             return False
