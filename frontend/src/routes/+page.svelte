@@ -149,15 +149,21 @@
 			const response = await verifyPassword(password, userName.trim());
 			setAuthenticated(response.token, response.name);
 			addToast($_('auth.welcome', { values: { name: response.name } }), 'success');
-			// Fetch library status (gets trending key), then load trending
-			const statusData = await getLibraryStatus();
-			updateLibraryStatus(statusData);
-			await loadTrending();
 		} catch (error) {
 			addToast(error.message || $_('auth.invalidCredentials'), 'error');
-		} finally {
 			$loading = false;
+			return;
 		}
+
+		// Fetch library status, then load trending. A status failure
+		// (e.g. cold start timeout) must not leave the home screen empty.
+		try {
+			updateLibraryStatus(await getLibraryStatus());
+		} catch (error) {
+			console.error('Failed to fetch library status:', error);
+		}
+		await loadTrending();
+		$loading = false;
 	}
 
 	async function loadTrending() {
@@ -213,9 +219,13 @@
 			await addRequest(item.id, item.media_type);
 			addToast($_('requests.addedToRequests', { values: { title: item.title } }), 'success');
 		} catch (error) {
-			// Revert on failure by refreshing from server
-			await refreshLibraryStatus();
 			addToast($_('requests.failedToAdd'), 'error');
+			// Revert the optimistic update by refreshing from server
+			try {
+				updateLibraryStatus(await getLibraryStatus());
+			} catch (statusError) {
+				console.error('Failed to refresh library status:', statusError);
+			}
 		}
 	}
 

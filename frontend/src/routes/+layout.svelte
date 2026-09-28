@@ -17,12 +17,22 @@
 	let loadingFeeds = false;
 	let pushLoading = false;
 
+	let mounted = false;
+	let pushInitialized = false;
+
+	// Runs on mount when already logged in, and again after an in-session login
+	// (otherwise navigator.serviceWorker.ready never resolves and the bell stays disabled)
+	$: if (mounted && $authenticated && !pushInitialized) {
+		pushInitialized = true;
+		registerServiceWorker();
+		checkPushState();
+	}
+
 	onMount(() => {
+		mounted = true;
 		if ($authenticated) {
 			// If authenticated, fetch library status (also warms up Lambda)
 			refreshLibraryStatus();
-			registerServiceWorker();
-			checkPushState();
 		} else {
 			// Preload auth params to warm up Lambda for login
 			preloadAuthParams();
