@@ -3,6 +3,7 @@ Database operations using lightweight DynamoDB client (no boto3).
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import datetime, timezone
 
@@ -105,10 +106,14 @@ def get_all_requests(media_type: str | None = None) -> list[dict]:
                 expression_attribute_values={':mt': media_type}
             )
         else:
-            # Scan entire table (filter out non-request entries)
-            all_items = client.scan()
-            # Filter out rate limit and library entries - only keep 'movie' and 'tv'
-            items = [item for item in all_items if item.get('media_type') in ('movie', 'tv')]
+            # Query each request partition rather than scanning the whole table
+            # (which also holds library, rate limit, push and cache entries)
+            items = []
+            for mt in ('movie', 'tv'):
+                items.extend(client.query(
+                    key_condition_expression='media_type = :mt',
+                    expression_attribute_values={':mt': mt}
+                ))
 
         # Sort by created_at descending
         items.sort(key=lambda x: x.get('created_at', ''), reverse=True)
@@ -180,12 +185,18 @@ def find_by_tvdb_id(tvdb_id: int, media_type: str) -> dict | None:
 def find_by_plex_guid(plex_guid: str) -> dict | None:
     """Find a request by Plex GUID."""
     try:
-        # Scan with filter (plex_guid is not a key)
-        all_items = _get_client().scan(
-            filter_expression='plex_guid = :pg',
-            expression_attribute_values={':pg': plex_guid}
-        )
-        return all_items[0] if all_items else None
+        # plex_guid is not a key; filter within the request partitions only
+        # instead of scanning library/cache rows too
+        client = _get_client()
+        for mt in ('movie', 'tv'):
+            items = client.query(
+                key_condition_expression='media_type = :mt',
+                filter_expression='plex_guid = :pg',
+                expression_attribute_values={':mt': mt, ':pg': plex_guid}
+            )
+            if items:
+                return items[0]
+        return None
     except Exception as e:
         print(f"Error finding by plex_guid: {e}", flush=True)
         return None
@@ -257,6 +268,7 @@ def record_failed_attempt(ip: str, window_seconds: int) -> int:
         ttl = current_time + window_seconds + 60  # Extra minute buffer
 
         # Try to increment existing counter
+        # 'ttl' is a DynamoDB reserved word, so it must go through an attribute name placeholder
         result = _get_client().update_item(
             key={
                 'media_type': f'RATELIMIT#{ip}',
@@ -265,7 +277,8 @@ def record_failed_attempt(ip: str, window_seconds: int) -> int:
             update_expression='SET failed_attempts = if_not_exists(failed_attempts, :zero) + :inc, '
                             'first_attempt = if_not_exists(first_attempt, :now), '
                             'last_attempt = :now, '
-                            'ttl = :ttl',
+                            '#ttl = :ttl',
+            expression_attribute_names={'#ttl': 'ttl'},
             expression_attribute_values={
                 ':zero': 0,
                 ':inc': 1,
@@ -412,6 +425,16 @@ def get_library_ids(media_type: str | None = None) -> set[tuple[int, str]]:
 # Caches plex_guid -> {tmdb_id, tvdb_id} for shows
 # This prevents repeated TVDB reverse lookups for episodes of the same show
 
+def _plex_guid_sort_key(plex_guid: str) -> int:
+    """
+    Stable numeric sort key for a Plex GUID.
+    Python's built-in hash() is salted per process, so it cannot be used for
+    anything persisted - each Lambda cold start would compute a different key.
+    """
+    digest = hashlib.sha256(plex_guid.encode('utf-8')).digest()
+    return int.from_bytes(digest[:6], 'big')  # 48 bits, well within DynamoDB's number precision
+
+
 def get_plex_guid_cache(plex_guid: str) -> dict | None:
     """
     Look up cached show-level IDs for a Plex GUID.
@@ -420,7 +443,7 @@ def get_plex_guid_cache(plex_guid: str) -> dict | None:
     try:
         item = _get_client().get_item({
             'media_type': 'PLEX_GUID_CACHE',
-            'tmdb_id': hash(plex_guid) % (2**31)  # Use hash as sort key
+            'tmdb_id': _plex_guid_sort_key(plex_guid)
         })
         # Verify the actual plex_guid matches (hash collision check)
         if item and item.get('plex_guid') == plex_guid:
@@ -441,7 +464,7 @@ def set_plex_guid_cache(plex_guid: str, tmdb_id: int | None, tvdb_id: int | None
     try:
         item = {
             'media_type': 'PLEX_GUID_CACHE',
-            'tmdb_id': hash(plex_guid) % (2**31),  # Use hash as sort key
+            'tmdb_id': _plex_guid_sort_key(plex_guid),
             'plex_guid': plex_guid,
             'cached_at': datetime.now(timezone.utc).isoformat()
         }

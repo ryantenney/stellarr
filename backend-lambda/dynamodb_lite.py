@@ -171,6 +171,7 @@ class DynamoDBClient:
         key_condition_expression: str,
         expression_attribute_values: dict,
         expression_attribute_names: dict = None,
+        filter_expression: str = None,
     ) -> list[dict]:
         """Query items by partition key."""
         payload = {
@@ -183,10 +184,22 @@ class DynamoDBClient:
 
         if expression_attribute_names:
             payload['ExpressionAttributeNames'] = expression_attribute_names
+        if filter_expression:
+            payload['FilterExpression'] = filter_expression
 
-        response = self._request('Query', payload)
-        items = response.get('Items', [])
-        return [self._unmarshal_item(item) for item in items]
+        # Handle pagination - each Query page is capped at 1MB of data read
+        all_items = []
+        while True:
+            response = self._request('Query', payload)
+            items = response.get('Items', [])
+            all_items.extend([self._unmarshal_item(item) for item in items])
+
+            last_key = response.get('LastEvaluatedKey')
+            if not last_key:
+                break
+            payload['ExclusiveStartKey'] = last_key
+
+        return all_items
 
     def scan(self, filter_expression: str = None, expression_attribute_values: dict = None) -> list[dict]:
         """Scan the entire table."""
@@ -221,6 +234,7 @@ class DynamoDBClient:
         expression_attribute_values: dict,
         condition_expression: str = None,
         return_values: str = 'NONE',
+        expression_attribute_names: dict = None,
     ) -> dict | None:
         """Update an item with an update expression."""
         payload = {
@@ -235,6 +249,8 @@ class DynamoDBClient:
 
         if condition_expression:
             payload['ConditionExpression'] = condition_expression
+        if expression_attribute_names:
+            payload['ExpressionAttributeNames'] = expression_attribute_names
 
         response = self._request('UpdateItem', payload)
 
